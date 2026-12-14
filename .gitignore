@@ -1,0 +1,47 @@
+# Dependencies
+node_modules/
+
+# Expo & Metro
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+.metro-health-check*
+
+# Generated native folders & Gradle build outputs
+/ios
+/android
+build/
+.gradle/
+
+# Third-party core binary (fetched via `npm run fetch-xray`)
+modules/vless-tester/android/src/main/jniLibs/arm64-v8a/libxray.so
+
+# Compiled release artifacts & archives
+*.apk
+*.aab
+*.zip
+
+# Signing keys & local secrets
+*.jks
+*.keystore
+*.p12
+*.pem
+*.key
+.env*
+local.properties
+signing.properties
+signing.local.json
+
+# TypeScript & logs
+*.tsbuildinfo
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.kotlin/
+*.orig.*
+
+# OS & editor
+.DS_Store
+.idea/
+.vscode/
