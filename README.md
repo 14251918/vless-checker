@@ -8,16 +8,26 @@
 
 Fast batch proxy checker for Android built around Xray-core, optimized for mobile networks (LTE/4G/5G).
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/main-journey.png" width="260" alt="Main screen in Journey theme showing verified proxy nodes with latency, stability, and speed bars" />
+  &nbsp;
+  <img src="docs/screenshots/settings-themes.png" width="260" alt="Tools and settings sheet with domain checks, sorting options, cycle mode, and 3 built-in themes" />
+  &nbsp;
+  <img src="docs/screenshots/main-light.png" width="260" alt="Main screen in Light theme showing high-contrast proxy results and filter chips" />
+</p>
+
 ## What It Does
 
-Checking 100-200 subscription nodes inside typical VPN clients over mobile data is slow because dead endpoints hold worker slots until full TLS timeouts expire. VLESS Checker splits the scan into two stages:
+Checking 100-200 subscription nodes inside typical proxy clients over mobile data is slow because dead endpoints hold worker slots until full TLS timeouts expire. VLESS Checker splits the scan into two stages:
 
 1. **Non-blocking TCP pre-filter (Java NIO `Selector`):** scans unique `host:port` pairs in sliding waves (~2 s) and drops unreachable endpoints before starting Xray. Survivors are ordered by TCP handshake latency so the fastest servers are verified first.
 2. **Real tunnel verification via Xray-core:** launches one `libxray.so` process for up to 200 nodes with isolated local HTTP proxy inbounds (no local DNS leaks or ISP DNS poisoning), pre-resolves server hostnames through Android's active network DNS, and probes `http://cp.cloudflare.com/cdn-cgi/trace` (with fallback to `gstatic/generate_204`) to measure real latency and extract the actual exit country (`loc=XX`) in a single round-trip.
 
 ### Features
 
-- **Protocols:** `vless://` (Reality, TLS, none, Vision flow, `tcp`/`raw`, `ws`, `grpc`, `httpupgrade`, `xhttp`/`splithttp` with `extra`, `http`/`h2`, `kcp`), `trojan://`, `vmess://`, and `ss://` (SIP002, legacy, Shadowsocks-2022).
+- **Protocols:** `vless://` (Reality, TLS, none, Vision flow, `tcp`/`raw`, `ws`, `grpc`, `httpupgrade`, `xhttp`/`splithttp` with `extra`, `http`/`h2`, `kcp`), `vmess://`, and `ss://` (SIP002, legacy, Shadowsocks-2022).
 - **Live streaming results:** reachable servers appear at the top as soon as they respond; dead ones drop to the bottom. Tap any row to copy its link.
 - **Mobile-aware throttling:** automatically adapts concurrency and timeouts for cellular vs Wi-Fi.
 - **Continuous cycle mode:** repeats checks back-to-back until stopped, reusing the running Xray instance when the reachable set is unchanged.
@@ -28,7 +38,7 @@ Checking 100-200 subscription nodes inside typical VPN clients over mobile data 
 ## Scope
 
 - Target architecture: **Android `arm64-v8a`** (Android 7.0+ / API 24+).
-- Supported core: **Xray-core** protocols only (`vless`, `trojan`, `vmess`, `ss`).
+- Supported core: **Xray-core** protocols only (`vless`, `vmess`, `ss`).
 
 ## Quick Start
 
@@ -73,7 +83,7 @@ By default, `assembleRelease` signs with the standard Android debug keystore so 
 ## Project Structure
 
 - `App.tsx` - main screen, check orchestration, subscriptions, groups, settings
-- `src/vless.ts` - URI parsers (`vless`, `trojan`, `vmess`, `ss`), SSRF host guard, Xray config builder
+- `src/vless.ts` - URI parsers (`vless`, `vmess`, `ss`), SSRF host guard, Xray config builder
 - `src/score.ts` - rating formula and tie-breaking row comparator
 - `src/theme.ts` - semantic tokens for the 3 built-in themes
 - `src/components/` - result cards, controls, backdrop, error boundary

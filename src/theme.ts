@@ -115,7 +115,7 @@ export const THEMES: Record<ThemeId, ThemeTokens> = {
     heroGrad: ['#F4F4F6', '#F4F4F6', '#F4F4F6'] as const,
     glowA: 'transparent',
     glowB: 'transparent',
-    // Darkened semantic status text for WCAG contrast on white surfaces (Neuro-Slider Pitfall #2)
+    // Darkened semantic status text for WCAG contrast on white surfaces
     good: '#047857',
     goodBg: 'rgba(4, 120, 87, 0.10)',
     goodBorder: 'rgba(4, 120, 87, 0.36)',

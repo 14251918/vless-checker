@@ -209,7 +209,7 @@ test('Android background-crash audit guards remain in place', () => {
   assert.ok(ktSrc.includes('procLock'), 'proc lifecycle must be synchronized');
 });
 
-test('Neuro-Slider theme audit: all 3 themes complete and zero hardcoded theme hexes in UI files', () => {
+test('theme audit: all 3 themes complete and zero hardcoded theme hexes in UI files', () => {
   assert.equal(DEFAULT_THEME, 'journey');
   assert.deepEqual(
     THEME_OPTIONS.map(t => t.id),

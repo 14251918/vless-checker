@@ -784,7 +784,7 @@ function MainApp() {
         raws.push(l.raw);
       }
     }
-    if (!raws.length) throw new Error('в подписке нет подходящих ссылок (vless/trojan/vmess/ss)');
+    if (!raws.length) throw new Error('в подписке нет подходящих ссылок (vless/vmess/ss)');
     AsyncStorage.setItem(subKey(sub.id), raws.slice(0, MAX_CACHE_LINKS).join('\n')).catch(() => {});
     patchSub(sub.id, { count: raws.length, updatedAt: Date.now() });
     return raws;
@@ -1168,7 +1168,7 @@ function MainApp() {
         setStatus(
           subFail
             ? 'Не удалось загрузить подписки. Проверьте адреса и сеть'
-            : 'Не найдено ссылок (vless / trojan / vmess / ss)',
+            : 'Не найдено ссылок (vless / vmess / ss)',
         );
         return;
       }
@@ -1769,7 +1769,7 @@ function MainApp() {
             style={[s.sourceSummary, { color: sourceParts.length ? theme.textStrong : theme.textHint }]}
             numberOfLines={1}
           >
-            {sourceParts.length ? sourceParts.join(' · ') : 'vless / trojan / vmess / ss или подписка'}
+            {sourceParts.length ? sourceParts.join(' · ') : 'vless / vmess / ss или подписка'}
           </Text>
           <View style={s.rowGap}>
             <ActionBtn
@@ -1803,7 +1803,7 @@ function MainApp() {
               value={input}
               onChangeText={setInput}
               editable={!running}
-              placeholder="vless://, trojan://, vmess://, ss:// или URL подписки"
+              placeholder="vless://, vmess://, ss:// или URL подписки"
               placeholderTextColor={theme.textHint}
               autoCapitalize="none"
               autoCorrect={false}
@@ -1881,47 +1881,52 @@ function MainApp() {
         </Pressable>
       </View>
 
-      {/* 3. Компактная строка статуса и прогресса */}
-      {(status !== '' || running) && (
+      {/* 3. Статус проверки: компактная плашка в процессе, легкая подпись в простое */}
+      {running ? (
         <View style={[s.statusStrip, { backgroundColor: theme.surface, borderColor: theme.border }]}>
           <View style={s.statusRow}>
             <View style={s.dotWrap}>
-              {running && (
-                <Animated.View
-                  style={[
-                    s.dotHalo,
-                    {
-                      backgroundColor: theme.accent,
-                      opacity: dotOpacity,
-                      transform: [{ scale: dotScale }],
-                    },
-                  ]}
-                />
-              )}
-              <View style={[s.dot, { backgroundColor: running ? theme.accent : theme.good }]} />
+              <Animated.View
+                style={[
+                  s.dotHalo,
+                  {
+                    backgroundColor: theme.accent,
+                    opacity: dotOpacity,
+                    transform: [{ scale: dotScale }],
+                  },
+                ]}
+              />
+              <View style={[s.dot, { backgroundColor: theme.accent }]} />
             </View>
             <Text style={[s.statusText, { color: theme.textBody }]} numberOfLines={2}>
               {status}
             </Text>
           </View>
-          {running && (
-            <View style={[s.track, { backgroundColor: theme.deep }]}>
-              <Animated.View
-                style={[
-                  s.fill,
-                  {
-                    backgroundColor: theme.accent,
-                    transform: [{ scaleX: progress }],
-                    transformOrigin: 'left center',
-                  },
-                ]}
-              />
-            </View>
-          )}
+          <View style={[s.track, { backgroundColor: theme.deep }]}>
+            <Animated.View
+              style={[
+                s.fill,
+                {
+                  backgroundColor: theme.accent,
+                  transform: [{ scaleX: progress }],
+                  transformOrigin: 'left center',
+                },
+              ]}
+            />
+          </View>
         </View>
+      ) : (
+        status !== '' && (
+          <View style={s.statusInline}>
+            <View style={[s.dot, { backgroundColor: theme.good }]} />
+            <Text style={[s.statusInlineText, { color: theme.textMuted }]} numberOfLines={1}>
+              {status}
+            </Text>
+          </View>
+        )
       )}
 
-      {/* 4. Фильтры + закрепленная кнопка «Копировать» в 1 ряд */}
+      {/* 4. Фильтры (включая группы и домены) + кнопка «Копировать» в 1 ряд */}
       {showBar && (
         <>
           <View style={s.filterCopyRow}>
@@ -1962,6 +1967,18 @@ function MainApp() {
                   onLongPress={() => openEditor(g)}
                 />
               ))}
+              {domCounts.size > 0 &&
+                onDomains.length > 0 &&
+                onDomains.map(d => (
+                  <FilterChip
+                    key={d.key}
+                    label={`${d.label} ✓ ${domCounts.get(d.key) ?? 0}`}
+                    dotColor={theme.good}
+                    active={filter === 'd:' + d.key}
+                    theme={theme}
+                    onPress={() => setFilter(f => (f === 'd:' + d.key ? 'all' : 'd:' + d.key))}
+                  />
+                ))}
               {activeSub && (
                 <FilterChip
                   label={activeSub.name}
@@ -1988,27 +2005,6 @@ function MainApp() {
               />
             )}
           </View>
-
-          {domCounts.size > 0 && onDomains.length > 0 && (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              style={s.domScroll}
-              contentContainerStyle={s.domScrollIn}
-              keyboardShouldPersistTaps="handled"
-            >
-              {onDomains.map(d => (
-                <FilterChip
-                  key={d.key}
-                  label={`${d.label} ✓ ${domCounts.get(d.key) ?? 0}`}
-                  dotColor={theme.good}
-                  active={filter === 'd:' + d.key}
-                  theme={theme}
-                  onPress={() => setFilter(f => (f === 'd:' + d.key ? 'all' : 'd:' + d.key))}
-                />
-              ))}
-            </ScrollView>
-          )}
 
           {scopeRaws && (
             <View style={[s.scopeBar, { backgroundColor: theme.surface, borderColor: theme.border }]}>
@@ -2124,7 +2120,7 @@ function MainApp() {
         <StatusBar style={theme.statusBar} />
         <JourneyBackdrop theme={theme} />
 
-        {/* Чистая верхняя панель Neuro-Slider */}
+        {/* Верхняя панель */}
         <View
           style={[
             s.topBar,
@@ -2207,7 +2203,7 @@ function MainApp() {
           windowSize={9}
         />
 
-        {/* Единое окно Настроек и инструментов (Домены, Скорость, Сортировка, 3 темы Neuro-Slider) */}
+        {/* Единое окно настроек и инструментов */}
         <Modal
           visible={settingsOpen}
           transparent
@@ -2343,7 +2339,7 @@ function MainApp() {
                     />
                   </View>
 
-                  {/* 3 темы Neuro-Slider */}
+                  {/* 3 темы оформления */}
                   <Text style={[s.secLabel, { color: theme.textMuted }]}>Оформление</Text>
                   <View style={s.themeList}>
                     {THEME_OPTIONS.map(opt => {
@@ -3135,6 +3131,17 @@ const s = StyleSheet.create({
     borderRadius: 2,
   },
 
+  statusInline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+    paddingHorizontal: 4,
+  },
+  statusInlineText: {
+    fontSize: 12,
+    flex: 1,
+    fontVariant: ['tabular-nums'],
+  },
   filterCopyRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -3143,13 +3150,6 @@ const s = StyleSheet.create({
   filterIn: {
     gap: 6,
     paddingRight: 4,
-  },
-  domScroll: {
-    marginHorizontal: -14,
-  },
-  domScrollIn: {
-    paddingHorizontal: 14,
-    gap: 6,
   },
   scopeBar: {
     flexDirection: 'row',
