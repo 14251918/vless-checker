@@ -2,7 +2,7 @@
   "expo": {
     "name": "VLESS Checker",
     "slug": "vless-checker",
-    "version": "1.3.1",
+    "version": "1.3.2",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "dark",
@@ -20,7 +20,7 @@
       "predictiveBackGestureEnabled": false,
       "allowBackup": false,
       "package": "io.github.firefly.vlesschecker",
-      "versionCode": 6
+      "versionCode": 7
     },
     "web": {
       "favicon": "./assets/favicon.png"
