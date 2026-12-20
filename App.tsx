@@ -17,6 +17,7 @@ import {
   AppState,
   Image,
   PermissionsAndroid,
+  Dimensions,
 } from 'react-native';
 import { StatusBar } from 'expo-status-bar';
 import * as SplashScreen from 'expo-splash-screen';
@@ -39,6 +40,7 @@ import { AppErrorBoundary } from './src/components/ErrorBoundary';
 import { JourneyBackdrop } from './src/components/JourneyBackdrop';
 import { ActionBtn, FilterChip, ThemeSwatches } from './src/components/UiControls';
 import { ResultItem, Row } from './src/components/ResultItem';
+import { SelectedCard } from './src/components/SelectedCard';
 import * as Tester from './modules/vless-tester';
 
 SplashScreen.preventAutoHideAsync().catch(() => {});
@@ -76,7 +78,20 @@ const RESULTS_KEY = 'vless-checker:results';
 const SUBS_KEY = 'vless-checker:subs';
 const SETTINGS_KEY = 'vless-checker:settings';
 const DOMAINS_KEY = 'vless-checker:domains';
+const SELECTED_KEY = 'vless-checker:selected';
+const SELECTED_STALE_MS = 2 * 60 * 1000;
 const subKey = (id: string) => `vless-checker:sub:${id}`;
+
+const DEFAULT_NET_INFO: Tester.NetworkInfo = {
+  isCellular: false,
+  hasIPv4: true,
+  hasIPv6: false,
+  label: 'Сеть',
+  vpnOnDevice: false,
+  activeIsVpn: false,
+  canBypassVpn: false,
+  vpnMode: 'none',
+};
 
 const tap = () => {
   Haptics.selectionAsync().catch(() => {});
@@ -366,6 +381,19 @@ function MainApp() {
   const [sortKey, setSortKey] = useState<SortKey>('score');
   const [cycle, setCycle] = useState(false);
   const [cycleSpeed, setCycleSpeed] = useState(false);
+  const [tapSwitch, setTapSwitch] = useState(false);
+  const [selectedRaw, setSelectedRaw] = useState<string | null>(null);
+  const [selectedChecking, setSelectedChecking] = useState(false);
+  const [selectedStage, setSelectedStage] = useState<'ping' | 'domains'>('ping');
+  const [netInfo, setNetInfo] = useState<Tester.NetworkInfo>(DEFAULT_NET_INFO);
+  const [vpnBannerDismissed, setVpnBannerDismissed] = useState(false);
+  const [v2rayInstalled, setV2rayInstalled] = useState(false);
+  const [switchHelperOn, setSwitchHelperOn] = useState(false);
+  const [switchHelperKilled, setSwitchHelperKilled] = useState(false);
+  const [sysInsets, setSysInsets] = useState<Tester.SystemInsets>(() => ({
+    top: Platform.OS === 'android' ? Math.max(RNStatusBar.currentHeight || 0, 36) : 50,
+    bottom: 0,
+  }));
 
   const theme = THEMES[themeId];
 
@@ -376,6 +404,18 @@ function MainApp() {
   const domOnRef = useRef(domOn);
   const rowsRef = useRef<Row[]>(rows);
   const cycleSpeedRef = useRef(cycleSpeed);
+  const tapSwitchRef = useRef(tapSwitch);
+  const selectedRawRef = useRef<string | null>(selectedRaw);
+  const v2rayInstalledRef = useRef(v2rayInstalled);
+  const selectedNeedsCheckRef = useRef<string | null>(null);
+  const selectedCheckBusyRef = useRef(false);
+  const selectedCheckPromiseRef = useRef<Promise<void> | null>(null);
+  const queuedSelectedRawRef = useRef<string | null>(null);
+  const lastSwitchTargetRef = useRef<{ raw: string; name: string } | null>(null);
+  const lastSwitchShownAtRef = useRef(0);
+  const checkSelectedRef = useRef<(raw: string, opts?: { silent?: boolean }) => Promise<void>>(
+    async () => {},
+  );
   const pendingSpeed = useRef<string[] | null>(null);
   const hydratedRef = useRef(false);
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -394,7 +434,10 @@ function MainApp() {
   useEffect(() => {
     cycleSpeedRef.current = cycleSpeed;
     domOnRef.current = domOn;
-  }, [cycleSpeed, domOn]);
+    tapSwitchRef.current = tapSwitch;
+    selectedRawRef.current = selectedRaw;
+    v2rayInstalledRef.current = v2rayInstalled;
+  }, [cycleSpeed, domOn, tapSwitch, selectedRaw, v2rayInstalled]);
 
   const setProgress = (v: number) => {
     if (!appActiveRef.current) return;
@@ -463,8 +506,65 @@ function MainApp() {
     [setRowsBoth, scheduleSave],
   );
 
-  // Обработка сворачивания/возврата и кнопки «Стоп» из шторки уведомлений
+  const refreshInsets = useCallback(async () => {
+    if (Platform.OS !== 'android') return;
+    try {
+      const ins = await Tester.getSystemInsets();
+      const top = Math.max(ins.top, RNStatusBar.currentHeight || 0, 24);
+      const bottom = Math.max(ins.bottom, 0);
+      setSysInsets(prev => (prev.top === top && prev.bottom === bottom ? prev : { top, bottom }));
+    } catch {}
+  }, []);
+
+  const refreshEnv = useCallback(async () => {
+    const [ni, inst, helper] = await Promise.all([
+      Tester.getNetworkInfo(),
+      Tester.isV2RayTunInstalled(),
+      Tester.getSwitchHelperState(),
+    ]);
+    setNetInfo(ni);
+    if (ni.vpnMode !== 'routed') setVpnBannerDismissed(false);
+    v2rayInstalledRef.current = inst;
+    setV2rayInstalled(inst);
+    setSwitchHelperOn(helper.running);
+    setSwitchHelperKilled(helper.enabled && !helper.running);
+    refreshInsets().catch(() => {});
+    return { ni, inst, helper };
+  }, [refreshInsets]);
+
+  // Обработка сворачивания/возврата, кнопки «Стоп» из шторки и статусов v2RayTun
   useEffect(() => {
+    const showSwitchToast = (st: Tester.SwitchStatus) => {
+      if (!st || st.at <= lastSwitchShownAtRef.current) return;
+      if (Date.now() - st.at > 20000) return;
+      if (
+        st.status === 'switched' ||
+        st.status === 'imported' ||
+        st.status === 'not_found' ||
+        st.status === 'timeout'
+      ) {
+        lastSwitchShownAtRef.current = st.at;
+        if (st.status === 'not_found' && lastSwitchTargetRef.current) {
+          const target = lastSwitchTargetRef.current;
+          Alert.alert(
+            'Не найдено в списке v2RayTun',
+            'Если узел из подписки, сначала обновите подписку в v2RayTun. Либо можно добавить его как отдельную конфигурацию.',
+            [
+              { text: 'Закрыть', style: 'cancel' },
+              {
+                text: 'Добавить',
+                onPress: () => {
+                  Tester.importInV2RayTun(target.raw).catch(() => {});
+                },
+              },
+            ],
+          );
+          return;
+        }
+        if (st.message) showToast(st.message);
+      }
+    };
+
     const sub = AppState.addEventListener('change', st => {
       const active = st === 'active';
       appActiveRef.current = active;
@@ -473,17 +573,38 @@ function MainApp() {
         persistNow(true);
       } else {
         setRows([...rowsRef.current]);
+        refreshEnv().catch(() => {});
+        Tester.getLastSwitchStatus()
+          .then(showSwitchToast)
+          .catch(() => {});
+        const sel = selectedRawRef.current;
+        if (sel && !busy.current && hydratedRef.current) {
+          const cur = rowsRef.current.find(r => r.link.raw === sel);
+          const onDoms = domainsRef.current.filter(d => d.on);
+          const missingDom =
+            !!cur && cur.ok && onDoms.length > 0 && onDoms.some(d => cur.dom?.[d.key] === undefined);
+          const stale = !cur || cur.at <= 0 || Date.now() - cur.at > SELECTED_STALE_MS;
+          if (selectedNeedsCheckRef.current === sel || stale || missingDom) {
+            checkSelectedRef.current(sel, { silent: true }).catch(() => {});
+          }
+        }
       }
     });
     const unsubFgStop = Tester.onForegroundStop(() => {
       cancel.current = true;
       setStatus('Остановлено из уведомления');
     });
+    const unsubSwitch = Tester.onSwitchStatus(showSwitchToast);
+    const dimSub = Dimensions.addEventListener('change', () => {
+      refreshInsets().catch(() => {});
+    });
     return () => {
       sub.remove();
+      dimSub.remove();
       unsubFgStop();
+      unsubSwitch();
     };
-  }, [persistNow]);
+  }, [persistNow, refreshEnv, refreshInsets, showToast]);
 
   // ---- загрузка сохраненного до скрытия splash screen ----
   useEffect(() => {
@@ -497,6 +618,7 @@ function MainApp() {
           SUBS_KEY,
           SETTINGS_KEY,
           DOMAINS_KEY,
+          SELECTED_KEY,
         ]);
         const m = new Map<string, string | null>(kv);
 
@@ -507,6 +629,11 @@ function MainApp() {
             if (SORTS.some(x => x.key === st.sort)) setSortKey(st.sort);
             if (typeof st.cycle === 'boolean') setCycle(st.cycle);
             if (typeof st.cycleSpeed === 'boolean') setCycleSpeed(st.cycleSpeed);
+            // v3 миграция: по умолчанию нажатие тестирует узел в верхней карточке без перехода в v2RayTun
+            if (st.v >= 3 && typeof st.tapSwitch === 'boolean') {
+              setTapSwitch(st.tapSwitch);
+              tapSwitchRef.current = st.tapSwitch;
+            }
             // v2 миграция: авто-домены только если пользователь явно включил их в v2
             if (st.v >= 2 && typeof st.domOn === 'boolean') {
               setDomOn(st.domOn);
@@ -514,6 +641,12 @@ function MainApp() {
             }
           }
         } catch {}
+
+        const savedSel = m.get(SELECTED_KEY);
+        if (savedSel && parseVless(savedSel)) {
+          selectedRawRef.current = savedSel;
+          setSelectedRaw(savedSel);
+        }
 
         try {
           const arr = JSON.parse(m.get(FAV_KEY) ?? 'null');
@@ -642,10 +775,15 @@ function MainApp() {
       } catch {
       } finally {
         hydratedRef.current = true;
+        await refreshInsets();
         SplashScreen.hideAsync().catch(() => {});
+        setTimeout(() => {
+          refreshInsets().catch(() => {});
+        }, 200);
+        refreshEnv().catch(() => {});
       }
     })();
-  }, [setRowsBoth]);
+  }, [setRowsBoth, refreshEnv, refreshInsets]);
 
   useEffect(() => {
     if (!hydratedRef.current) return;
@@ -659,9 +797,9 @@ function MainApp() {
     if (!hydratedRef.current) return;
     AsyncStorage.setItem(
       SETTINGS_KEY,
-      JSON.stringify({ v: 2, theme: themeId, sort: sortKey, cycle, cycleSpeed, domOn }),
+      JSON.stringify({ v: 3, theme: themeId, sort: sortKey, cycle, cycleSpeed, domOn, tapSwitch }),
     ).catch(() => {});
-  }, [themeId, sortKey, cycle, cycleSpeed, domOn]);
+  }, [themeId, sortKey, cycle, cycleSpeed, domOn, tapSwitch]);
 
   useEffect(
     () => () => {
@@ -699,6 +837,223 @@ function MainApp() {
   );
 
   const copyRaw = useCallback((raw: string) => copyText(raw, 'Ссылка скопирована'), [copyText]);
+
+  const abortSelectedCheckIfRunning = useCallback(async () => {
+    if (!selectedCheckBusyRef.current) return;
+    queuedSelectedRawRef.current = null;
+    cancel.current = true;
+    Tester.cancelActive().catch(() => {});
+    const p = selectedCheckPromiseRef.current;
+    if (p) {
+      try {
+        await p;
+      } catch {}
+    }
+  }, []);
+
+  const setSelected = useCallback((raw: string | null) => {
+    selectedRawRef.current = raw;
+    setSelectedRaw(raw);
+    if (raw) {
+      AsyncStorage.setItem(SELECTED_KEY, raw).catch(() => {});
+    } else {
+      selectedNeedsCheckRef.current = null;
+      queuedSelectedRawRef.current = null;
+      if (selectedCheckBusyRef.current) {
+        cancel.current = true;
+        Tester.cancelActive().catch(() => {});
+      }
+      AsyncStorage.removeItem(SELECTED_KEY).catch(() => {});
+    }
+  }, []);
+
+  // Точечная проверка выбранного узла (пинг + страна + все включенные сервисы)
+  const checkSelected = useCallback(
+    async (raw: string, opts?: { silent?: boolean }) => {
+      const link = parseVless(raw);
+      if (!link) return;
+      if (busy.current) {
+        if (selectedCheckBusyRef.current) {
+          queuedSelectedRawRef.current = raw;
+          cancel.current = true;
+          Tester.cancelActive().catch(() => {});
+          return;
+        }
+        selectedNeedsCheckRef.current = raw;
+        if (!opts?.silent) showToast('Узел проверится после текущего прохода');
+        return;
+      }
+      const upsertRow = (updated: Row) => {
+        const exists = rowsRef.current.some(r => r.link.raw === raw);
+        const nextRows = exists
+          ? rowsRef.current.map(r => (r.link.raw === raw ? updated : r))
+          : [updated, ...rowsRef.current];
+        commit(nextRows);
+      };
+      let work: Promise<void> | null = null;
+      work = (async () => {
+        busy.current = true;
+        selectedCheckBusyRef.current = true;
+        cancel.current = false;
+        selectedNeedsCheckRef.current = null;
+        setSelectedChecking(true);
+        setSelectedStage('ping');
+        let started = false;
+        try {
+          const basePort = await pickBasePort(1);
+          await Tester.startCore(JSON.stringify(buildConfig([link], basePort)), basePort);
+          started = true;
+          if (cancel.current) return;
+
+          const pr = parseJsonArr(
+            await Tester.probe([basePort], PROBE_URL, PROBE_FALLBACK_URL, PROBE_TIMEOUT, 1),
+          );
+          if (cancel.current) return;
+          const res = pr[0];
+          const prev = rowsRef.current.find(r => r.link.raw === raw);
+          let updated = nextRow(prev, link, res, Date.now(), prev?.src);
+          upsertRow(updated);
+
+          const domList = domainsRef.current.filter(d => d.on);
+          if (updated.ok && domList.length > 0 && !cancel.current) {
+            setSelectedStage('domains');
+            try {
+              const dpr = parseJsonArr(
+                await Tester.probeMulti(
+                  [basePort],
+                  domList.map(d => d.url),
+                  DOMAIN_TIMEOUT,
+                  Math.min(domList.length, 6),
+                ),
+              );
+              if (cancel.current) return;
+              const flags = Array.isArray(dpr[0]?.ok) ? dpr[0].ok : null;
+              if (flags) {
+                const dom: Record<string, boolean> = { ...(updated.dom ?? {}) };
+                domList.forEach((d, idx) => {
+                  dom[d.key] = !!flags[idx];
+                });
+                updated = { ...updated, dom };
+                upsertRow(updated);
+              }
+            } catch {}
+          }
+
+          if (!opts?.silent && !cancel.current) {
+            showToast(
+              updated.ok ? `Работает · ${updated.lat} мс` : 'Выбранный узел недоступен',
+            );
+          }
+        } catch (e: any) {
+          if (!opts?.silent && !cancel.current) showToast(`Ошибка: ${errText(e).slice(0, 60)}`);
+        } finally {
+          if (started) {
+            try {
+              await Tester.stopCore();
+            } catch {}
+          }
+          await persistNow(true);
+          if (selectedCheckPromiseRef.current === work) {
+            selectedCheckPromiseRef.current = null;
+          }
+          selectedCheckBusyRef.current = false;
+          busy.current = false;
+          const nextRaw = queuedSelectedRawRef.current;
+          queuedSelectedRawRef.current = null;
+          if (nextRaw) {
+            checkSelectedRef.current(nextRaw, { silent: true }).catch(() => {});
+          } else {
+            setSelectedChecking(false);
+            setSelectedStage('ping');
+          }
+        }
+      })();
+      selectedCheckPromiseRef.current = work;
+      await work;
+    },
+    [commit, persistNow, showToast],
+  );
+
+  useEffect(() => {
+    checkSelectedRef.current = checkSelected;
+  }, [checkSelected]);
+
+  const selectAndTest = useCallback(
+    (raw: string) => {
+      if (!parseVless(raw)) return;
+      tap();
+      setSelected(raw);
+      Clipboard.setStringAsync(raw).catch(() => {});
+      checkSelectedRef.current(raw, { silent: true }).catch(() => {});
+    },
+    [setSelected],
+  );
+
+  const promptKilledHelperAlert = useCallback(() => {
+    Alert.alert(
+      'Служба автопоиска остановлена системой',
+      'На HyperOS в «Спец. возможностях» появляется надпись «Сервис работает некорректно». Выключите и снова включите верхний тумблер VLESS Checker (нижний про ярлык не трогайте).',
+      [
+        { text: 'Спец. возможности', onPress: () => Tester.openAccessibilitySettings().catch(() => {}) },
+        { text: 'Открыть v2RayTun', onPress: () => Tester.openV2RayTun().catch(() => {}) },
+        { text: 'Закрыть', style: 'cancel' },
+      ],
+    );
+  }, []);
+
+  const selectAndSwitch = useCallback(
+    async (raw: string) => {
+      const link = parseVless(raw);
+      if (!link) return;
+      tap();
+      if (selectedCheckBusyRef.current) {
+        queuedSelectedRawRef.current = null;
+        cancel.current = true;
+        Tester.cancelActive().catch(() => {});
+      }
+      setSelected(raw);
+      Clipboard.setStringAsync(raw).catch(() => {});
+
+      const installed = await Tester.isV2RayTunInstalled();
+      v2rayInstalledRef.current = installed;
+      setV2rayInstalled(installed);
+
+      if (installed) {
+        lastSwitchTargetRef.current = { raw, name: link.name };
+        const cur = rowsRef.current.find(r => r.link.raw === raw);
+        const onDoms = domainsRef.current.filter(d => d.on);
+        const hasAllDoms = onDoms.every(d => cur?.dom?.[d.key] !== undefined);
+        const freshOk = !!cur && cur.ok && cur.at > 0 && Date.now() - cur.at < 30_000 && hasAllDoms;
+        if (!freshOk) {
+          selectedNeedsCheckRef.current = raw;
+        }
+        const res = await Tester.switchInV2RayTun(raw, link.name, link.host);
+        if (res.mode === 'killed') {
+          refreshEnv().catch(() => {});
+          promptKilledHelperAlert();
+          return;
+        }
+        if (res.message) showToast(res.message);
+        if (!res.ok && !freshOk) checkSelectedRef.current(raw, { silent: true }).catch(() => {});
+      } else {
+        showToast('Ссылка скопирована');
+        checkSelectedRef.current(raw, { silent: true }).catch(() => {});
+      }
+    },
+    [promptKilledHelperAlert, refreshEnv, setSelected, showToast],
+  );
+
+  const promptAccessibilityGuide = useCallback(() => {
+    Alert.alert(
+      'Включение автоперехода',
+      '1. Откройте «О приложении» и включите «Разрешить ограниченные настройки» (Android 13+).\n\n2. В «Спец. возможностях» -> «Скачанные приложения» -> «VLESS Checker» включите только верхний тумблер («Использовать»). Нижний тумблер («Ярлык / Кнопка на экране») не включайте.',
+      [
+        { text: '1. О приложении', onPress: () => Tester.openAppDetailsSettings().catch(() => {}) },
+        { text: '2. Спец. возможности', onPress: () => Tester.openAccessibilitySettings().catch(() => {}) },
+        { text: 'Закрыть', style: 'cancel' },
+      ],
+    );
+  }, []);
 
   const toggleFav = useCallback((raw: string) => {
     const next = new Set(favsRef.current);
@@ -784,7 +1139,7 @@ function MainApp() {
         raws.push(l.raw);
       }
     }
-    if (!raws.length) throw new Error('в подписке нет подходящих ссылок (vless/vmess/ss)');
+    if (!raws.length) throw new Error('в подписке нет подходящих ссылок (vless/vmess/ss/hy2)');
     AsyncStorage.setItem(subKey(sub.id), raws.slice(0, MAX_CACHE_LINKS).join('\n')).catch(() => {});
     patchSub(sub.id, { count: raws.length, updatedAt: Date.now() });
     return raws;
@@ -987,6 +1342,7 @@ function MainApp() {
   };
 
   const runSpeed = async (raws: string[]) => {
+    if (selectedCheckBusyRef.current) await abortSelectedCheckIfRunning();
     if (busy.current) {
       pendingSpeed.current = raws;
       showToast('Скорость замерится после текущего прохода');
@@ -1017,6 +1373,7 @@ function MainApp() {
 
   // ---- проверка доменов по требованию на уже найденных живых ----
   const runDomainsOnAlive = async (raws?: string[]) => {
+    if (selectedCheckBusyRef.current) await abortSelectedCheckIfRunning();
     if (busy.current) {
       showToast('Дождитесь окончания текущей проверки');
       return;
@@ -1094,6 +1451,7 @@ function MainApp() {
 
   // ---- 2-ступенчатая турбо-проверка: NIO TCP префильтр (~2 с) → быстрый VLESS тест выживших ----
   const run = async (scope?: string[], srcId?: string) => {
+    if (selectedCheckBusyRef.current) await abortSelectedCheckIfRunning();
     if (busy.current) return;
     busy.current = true;
     cancel.current = false;
@@ -1161,14 +1519,16 @@ function MainApp() {
 
     try {
       await ensureNotifPermission();
-      const netInfo = await Tester.getNetworkInfo();
-      netLabel = netInfo.label || '';
+      const netInfoNow = await Tester.getNetworkInfo();
+      setNetInfo(netInfoNow);
+      if (netInfoNow.vpnMode !== 'routed') setVpnBannerDismissed(false);
+      netLabel = netInfoNow.label || '';
       const { links, srcOf, subFail, over } = await gather(input, scopeRaws, favSnap, srcId);
       if (!links.length) {
         setStatus(
           subFail
             ? 'Не удалось загрузить подписки. Проверьте адреса и сеть'
-            : 'Не найдено ссылок (vless / vmess / ss)',
+            : 'Не найдено ссылок (vless / vmess / ss / hy2)',
         );
         return;
       }
@@ -1201,7 +1561,7 @@ function MainApp() {
         const tcpCandidates: Vless[] = [];
         const udpBypass: Vless[] = [];
         for (const l of chunk) {
-          if (l.params.type === 'kcp') udpBypass.push(l);
+          if (l.params.type === 'kcp' || l.proto === 'hy2') udpBypass.push(l);
           else tcpCandidates.push(l);
         }
         if (!tcpCandidates.length) return chunk;
@@ -1219,10 +1579,14 @@ function MainApp() {
           const res = await Tester.tcpPrefilter([...uniqMap.values()], 0);
           if (cancel.current) return [];
           const aliveSet = new Set(res.alive);
+          const unresolvedSet = new Set(res.unresolved ?? []);
           const survivors: Vless[] = [...udpBypass];
+          const deferredUnresolved: Vless[] = [];
           const deadNow: Vless[] = [];
           for (const l of tcpCandidates) {
-            if (aliveSet.has(`${l.host}:${l.port}`)) survivors.push(l);
+            const key = `${l.host}:${l.port}`;
+            if (aliveSet.has(key)) survivors.push(l);
+            else if (unresolvedSet.has(key)) deferredUnresolved.push(l);
             else deadNow.push(l);
           }
 
@@ -1242,6 +1606,8 @@ function MainApp() {
             const tb = res.tcpMs[`${b.host}:${b.port}`] ?? 99999;
             return ta - tb;
           });
+          // Домены с FakeIP/неответившим DNS при активном туннеле не отбрасываем, а проверяем через Xray
+          if (deferredUnresolved.length) survivors.push(...deferredUnresolved);
           setProgress((batchIdx + 0.28) / batches);
           return survivors;
         } catch {
@@ -1540,7 +1906,12 @@ function MainApp() {
       setRunning(false);
       const want = pendingSpeed.current;
       pendingSpeed.current = null;
-      if (want && !cancel.current) runSpeed(want);
+      const wantSel = selectedNeedsCheckRef.current;
+      if (want && !cancel.current) {
+        runSpeed(want);
+      } else if (wantSel && !cancel.current && appActiveRef.current) {
+        checkSelectedRef.current(wantSel, { silent: true }).catch(() => {});
+      }
     }
   };
 
@@ -1711,6 +2082,19 @@ function MainApp() {
 
   const scopeRaws = activeGroup ? activeGroup.members : filter === 'fav' ? [...favs] : null;
   const menuRow = menuRaw ? rowFor(menuRaw) : null;
+  const selectedRow = useMemo(
+    () => (selectedRaw ? rowFor(selectedRaw) : null),
+    [selectedRaw, rowFor],
+  );
+  const selectedDomItems = useMemo(
+    () =>
+      onDomains.map(d => ({
+        key: d.key,
+        label: d.label,
+        ok: selectedRow?.ok ? selectedRow.dom?.[d.key] : undefined,
+      })),
+    [onDomains, selectedRow],
+  );
 
   const showBar = rows.length > 0 || groups.length > 0 || favs.size > 0 || subs.length > 0;
   const canRun = inputCount > 0 || favs.size > 0 || enabledSubs > 0;
@@ -1741,16 +2125,17 @@ function MainApp() {
         item={item}
         index={index}
         fav={favs.has(item.link.raw)}
+        selected={selectedRaw === item.link.raw}
         dots={dotsMap.get(item.link.raw) ?? ''}
         doms={domStr(item)}
         fmtWhen={fmtWhen}
         theme={theme}
-        onCopy={copyRaw}
+        onCopy={tapSwitch ? selectAndSwitch : selectAndTest}
         onFav={toggleFav}
         onMenu={openMenu}
       />
     ),
-    [favs, dotsMap, domStr, theme, copyRaw, toggleFav, openMenu],
+    [favs, selectedRaw, dotsMap, domStr, theme, tapSwitch, selectAndSwitch, selectAndTest, toggleFav, openMenu],
   );
 
   // ---- Компактный главный экран: минимум блоков, список сразу наверху ----
@@ -1769,7 +2154,7 @@ function MainApp() {
             style={[s.sourceSummary, { color: sourceParts.length ? theme.textStrong : theme.textHint }]}
             numberOfLines={1}
           >
-            {sourceParts.length ? sourceParts.join(' · ') : 'vless / vmess / ss или подписка'}
+            {sourceParts.length ? sourceParts.join(' · ') : 'vless / vmess / ss / hy2 или подписка'}
           </Text>
           <View style={s.rowGap}>
             <ActionBtn
@@ -1803,7 +2188,7 @@ function MainApp() {
               value={input}
               onChangeText={setInput}
               editable={!running}
-              placeholder="vless://, vmess://, ss:// или URL подписки"
+              placeholder="vless://, vmess://, ss://, hy2:// или URL подписки"
               placeholderTextColor={theme.textHint}
               autoCapitalize="none"
               autoCorrect={false}
@@ -1924,6 +2309,56 @@ function MainApp() {
             </Text>
           </View>
         )
+      )}
+
+      {/* 3b. Подсказка при активном туннеле без обхода (мешает поиску на мобильных белых списках) */}
+      {netInfo.vpnMode === 'routed' && !vpnBannerDismissed && (
+        <View style={[s.vpnBanner, { backgroundColor: theme.warnBg, borderColor: theme.warnBorder }]}>
+          <Text style={[s.vpnBannerText, { color: theme.textStrong }]}>
+            Активный туннель не дает проверять узлы напрямую. Для мобильных белых списков в v2RayTun
+            откройте: Настройки → Маршрутизация → Маршрутизация выбранных приложений → Режим обхода
+            → отметьте VLESS Checker и переподключите туннель.
+          </Text>
+          <View style={s.rowGap}>
+            {v2rayInstalled && (
+              <ActionBtn
+                label={switchHelperOn ? 'В раздел обхода' : 'Открыть v2RayTun'}
+                compact
+                theme={theme}
+                onPress={() => {
+                  tap();
+                  Tester.openV2RayTunBypass()
+                    .then(r => {
+                      if (r.mode === 'killed') {
+                        refreshEnv().catch(() => {});
+                        promptKilledHelperAlert();
+                        return;
+                      }
+                      if (r.message) showToast(r.message);
+                    })
+                    .catch(() => {});
+                }}
+              />
+            )}
+            {v2rayInstalled && !switchHelperOn && (
+              <ActionBtn
+                label="Автопереход"
+                compact
+                theme={theme}
+                onPress={() => {
+                  tap();
+                  promptAccessibilityGuide();
+                }}
+              />
+            )}
+            <ActionBtn
+              label="Скрыть"
+              compact
+              theme={theme}
+              onPress={() => setVpnBannerDismissed(true)}
+            />
+          </View>
+        </View>
       )}
 
       {/* 4. Фильтры (включая группы и домены) + кнопка «Копировать» в 1 ряд */}
@@ -2097,7 +2532,7 @@ function MainApp() {
         <View style={s.empty}>
           <Text style={[s.emptyHead, { color: theme.textStrong }]}>Быстрая проверка VLESS</Text>
           <Text style={[s.emptyText, { color: theme.textMuted }]}>
-            Вставьте ссылки или добавьте подписку и нажмите «⚡ Быстро». Сначала TCP-фильтр за пару секунд отсечет мертвые, затем живые сразу появятся сверху (нажатие по строке копирует ссылку).
+            Вставьте ссылки или добавьте подписку и нажмите «⚡ Быстро». Сначала TCP-фильтр за пару секунд отсечет мертвые, затем живые сразу появятся сверху (нажатие по строке сразу проверяет узел в верхней карточке).
           </Text>
         </View>
       );
@@ -2109,7 +2544,8 @@ function MainApp() {
     );
   })();
 
-  const topInset = Platform.OS === 'android' ? RNStatusBar.currentHeight ?? 24 : 50;
+  const topInset = sysInsets.top;
+  const bottomInset = sysInsets.bottom;
 
   return (
     <AppErrorBoundary theme={theme}>
@@ -2125,7 +2561,7 @@ function MainApp() {
           style={[
             s.topBar,
             {
-              paddingTop: topInset + 6,
+              paddingTop: topInset + 8,
               backgroundColor: theme.id === 'journey' ? 'transparent' : theme.surface,
               borderBottomColor: theme.borderSubtle,
             },
@@ -2189,6 +2625,39 @@ function MainApp() {
           </View>
         </View>
 
+        {/* Закрепленная карточка выбранного узла над списком */}
+        {selectedRow && (
+          <View
+            style={[
+              s.fixedSelectedWrap,
+              {
+                backgroundColor: theme.id === 'journey' ? 'transparent' : theme.bg,
+                borderBottomColor: theme.borderSubtle,
+              },
+            ]}
+          >
+            <SelectedCard
+              row={selectedRow}
+              checking={selectedChecking}
+              checkingStage={selectedStage}
+              domItems={selectedDomItems}
+              v2rayInstalled={v2rayInstalled}
+              fmtWhen={fmtWhen}
+              theme={theme}
+              onCheck={() => {
+                tap();
+                checkSelected(selectedRow.link.raw);
+              }}
+              onSwitch={() => selectAndSwitch(selectedRow.link.raw)}
+              onCopy={() => copyRaw(selectedRow.link.raw)}
+              onClear={() => {
+                tap();
+                setSelected(null);
+              }}
+            />
+          </View>
+        )}
+
         <FlatList
           data={shown}
           keyExtractor={keyOf}
@@ -2197,7 +2666,7 @@ function MainApp() {
           ListEmptyComponent={empty ?? undefined}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
-          contentContainerStyle={s.content}
+          contentContainerStyle={[s.content, { paddingBottom: 80 + bottomInset }]}
           initialNumToRender={16}
           maxToRenderPerBatch={16}
           windowSize={9}
@@ -2215,7 +2684,10 @@ function MainApp() {
             onPress={() => setSettingsOpen(false)}
           >
             <Pressable
-              style={[s.modalCard, { backgroundColor: theme.surface, borderColor: theme.border }]}
+              style={[
+                s.modalCard,
+                { backgroundColor: theme.surface, borderColor: theme.border, paddingBottom: 22 + bottomInset },
+              ]}
               onPress={() => {}}
             >
               <View style={[s.grabber, { backgroundColor: theme.border }]} />
@@ -2339,6 +2811,104 @@ function MainApp() {
                     />
                   </View>
 
+                  {/* Переключение в v2RayTun */}
+                  <Text style={[s.secLabel, { color: theme.textMuted }]}>Переключение v2RayTun</Text>
+                  <Pressable
+                    style={s.gRow}
+                    onPress={() => {
+                      tap();
+                      setTapSwitch(v => !v);
+                    }}
+                  >
+                    <Text
+                      style={[
+                        s.checkMark,
+                        { width: 24, color: tapSwitch ? theme.accent : theme.textHint },
+                      ]}
+                    >
+                      {tapSwitch ? '☑' : '☐'}
+                    </Text>
+                    <View style={s.flex1}>
+                      <Text style={[s.gName, { color: theme.textStrong }]}>
+                        При нажатии сразу открывать v2RayTun
+                      </Text>
+                      <Text style={[s.subMeta, { color: theme.textMuted }]}>
+                        Выкл = сначала тест в верхней карточке без перехода, в v2RayTun по кнопке
+                      </Text>
+                    </View>
+                  </Pressable>
+
+                  <View
+                    style={[
+                      s.helperBox,
+                      {
+                        backgroundColor: theme.deep,
+                        borderColor: switchHelperOn
+                          ? theme.goodBorder
+                          : switchHelperKilled
+                            ? theme.warnBorder
+                            : theme.border,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        s.helperTitle,
+                        {
+                          color: switchHelperOn
+                            ? theme.good
+                            : switchHelperKilled
+                              ? theme.warn
+                              : theme.textStrong,
+                        },
+                      ]}
+                    >
+                      {switchHelperOn
+                        ? 'Авто-поиск в списке v2RayTun: включен ✓'
+                        : switchHelperKilled
+                          ? 'Авто-поиск: остановлен системой'
+                          : 'Авто-поиск в списке v2RayTun: выключен'}
+                    </Text>
+                    <Text style={[s.subMeta, { color: theme.textMuted }]}>
+                      {switchHelperOn
+                        ? 'Работает только в окне v2RayTun в течение 10 с после нажатия.'
+                        : switchHelperKilled
+                          ? 'Откройте «Спец. возможности» -> «VLESS Checker», выключите и снова включите верхний тумблер.'
+                          : 'Без спецразрешения кнопка просто открывает v2RayTun и копирует ссылку. Для авто-поиска в списке включите службу.'}
+                    </Text>
+                    <View style={s.modalRowLeft}>
+                      <ActionBtn
+                        label={
+                          switchHelperOn
+                            ? 'Спец. возможности'
+                            : switchHelperKilled
+                              ? 'Перезапустить'
+                              : 'Включить'
+                        }
+                        compact
+                        variant={switchHelperOn ? 'idle' : 'primary'}
+                        theme={theme}
+                        onPress={() => {
+                          tap();
+                          if (switchHelperOn || switchHelperKilled) {
+                            Tester.openAccessibilitySettings().catch(() => {});
+                          } else {
+                            promptAccessibilityGuide();
+                          }
+                        }}
+                      />
+                      <ActionBtn
+                        label="Доступ (Android 13+)"
+                        compact
+                        theme={theme}
+                        onPress={() => {
+                          tap();
+                          Tester.openAppDetailsSettings().catch(() => {});
+                        }}
+                      />
+                    </View>
+                  </View>
+
                   {/* 3 темы оформления */}
                   <Text style={[s.secLabel, { color: theme.textMuted }]}>Оформление</Text>
                   <View style={s.themeList}>
@@ -2412,7 +2982,10 @@ function MainApp() {
             onPress={() => setMenuRaw(null)}
           >
             <Pressable
-              style={[s.modalCard, { backgroundColor: theme.surface, borderColor: theme.border }]}
+              style={[
+                s.modalCard,
+                { backgroundColor: theme.surface, borderColor: theme.border, paddingBottom: 22 + bottomInset },
+              ]}
               onPress={() => {}}
             >
               <View style={[s.grabber, { backgroundColor: theme.border }]} />
@@ -2428,9 +3001,31 @@ function MainApp() {
                   </Text>
                   <View style={s.modalRowLeft}>
                     <ActionBtn
-                      label="Копировать"
+                      label={v2rayInstalled ? 'В v2RayTun' : 'Выбрать'}
                       compact
                       variant="primary"
+                      theme={theme}
+                      onPress={() => {
+                        const raw = menuRow.link.raw;
+                        setMenuRaw(null);
+                        selectAndSwitch(raw);
+                      }}
+                    />
+                    {v2rayInstalled && (
+                      <ActionBtn
+                        label="Импорт в v2RayTun"
+                        compact
+                        theme={theme}
+                        onPress={() => {
+                          const raw = menuRow.link.raw;
+                          setMenuRaw(null);
+                          Tester.importInV2RayTun(raw).catch(() => {});
+                        }}
+                      />
+                    )}
+                    <ActionBtn
+                      label="Копировать"
+                      compact
                       theme={theme}
                       onPress={() => {
                         copyRaw(menuRow.link.raw);
@@ -2521,7 +3116,10 @@ function MainApp() {
             onPress={() => setEditor(null)}
           >
             <Pressable
-              style={[s.modalCard, { backgroundColor: theme.surface, borderColor: theme.border }]}
+              style={[
+                s.modalCard,
+                { backgroundColor: theme.surface, borderColor: theme.border, paddingBottom: 22 + bottomInset },
+              ]}
               onPress={() => {}}
             >
               <View style={[s.grabber, { backgroundColor: theme.border }]} />
@@ -2614,7 +3212,10 @@ function MainApp() {
             }}
           >
             <Pressable
-              style={[s.modalCard, { backgroundColor: theme.surface, borderColor: theme.border }]}
+              style={[
+                s.modalCard,
+                { backgroundColor: theme.surface, borderColor: theme.border, paddingBottom: 22 + bottomInset },
+              ]}
               onPress={() => {}}
             >
               <View style={[s.grabber, { backgroundColor: theme.border }]} />
@@ -2783,7 +3384,10 @@ function MainApp() {
             }}
           >
             <Pressable
-              style={[s.modalCard, { backgroundColor: theme.surface, borderColor: theme.border }]}
+              style={[
+                s.modalCard,
+                { backgroundColor: theme.surface, borderColor: theme.border, paddingBottom: 22 + bottomInset },
+              ]}
               onPress={() => {}}
             >
               <View style={[s.grabber, { backgroundColor: theme.border }]} />
@@ -2919,6 +3523,7 @@ function MainApp() {
             s.toast,
             {
               backgroundColor: theme.toastBg,
+              bottom: 24 + bottomInset,
               opacity: toastAnim,
               transform: [
                 {
@@ -2998,6 +3603,11 @@ const s = StyleSheet.create({
     marginTop: 2,
   },
 
+  fixedSelectedWrap: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderBottomWidth: 1,
+  },
   content: {
     paddingHorizontal: 14,
     paddingTop: 10,
@@ -3141,6 +3751,28 @@ const s = StyleSheet.create({
     fontSize: 12,
     flex: 1,
     fontVariant: ['tabular-nums'],
+  },
+  vpnBanner: {
+    borderRadius: RADIUS.btn,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    gap: 8,
+  },
+  vpnBannerText: {
+    fontSize: 12.5,
+    lineHeight: 17,
+  },
+  helperBox: {
+    borderRadius: RADIUS.btn,
+    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 9,
+    gap: 6,
+  },
+  helperTitle: {
+    fontSize: 13,
+    fontWeight: '700',
   },
   filterCopyRow: {
     flexDirection: 'row',

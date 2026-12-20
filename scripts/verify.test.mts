@@ -155,6 +155,45 @@ test('parseVless supports trojan://, vmess://, and ss:// (SIP002, legacy, SS-202
   assert.equal(cfg.outbounds[5].protocol, 'shadowsocks');
 });
 
+test('parseVless supports Xray 26 vcn, pcs, fm (finalmask), hellochrome_auto, and hysteria2/hy2', () => {
+  const fmJson = JSON.stringify({
+    tcp: [{ type: 'fragment', settings: { packets: 'tlshello', length: '10-20', delay: '0' } }],
+  });
+  const wsLink = parseVless(
+    `vless://11111111-1111-1111-1111-111111111111@198.51.100.10:443?type=ws&security=tls&sni=example.org&host=example.org&fp=hellochrome_auto&vcn=cdn.example.net&pcs=deadbeef&fm=${encodeURIComponent(fmJson)}#WS-FM`,
+  );
+  assert.ok(wsLink);
+  const hy2Full = parseVless(
+    `hysteria2://synth-auth-token@hy2.example.org:1443?alpn=h3&sni=hy2.example.org&vcn=cert.example.org&fm=${encodeURIComponent('{"quicParams":{"congestion":"bbr"}}')}#HY2-Full`,
+  );
+  assert.ok(hy2Full);
+  assert.equal(hy2Full.proto, 'hy2');
+  assert.equal(hy2Full.port, 1443);
+
+  const hy2Short = parseVless('hy2://synth-pass@203.0.113.5?sni=hy2.example.net#HY2-Short');
+  assert.ok(hy2Short);
+  assert.equal(hy2Short.proto, 'hy2');
+  assert.equal(hy2Short.port, 443);
+
+  const cfg = buildConfig([wsLink, hy2Full, hy2Short], 25000);
+  const wsOut = cfg.outbounds[2] as any;
+  assert.equal(wsOut.streamSettings.tlsSettings.verifyPeerCertByName, 'cdn.example.net');
+  assert.equal(wsOut.streamSettings.tlsSettings.pinnedPeerCertSha256, 'deadbeef');
+  assert.equal(wsOut.streamSettings.tlsSettings.fingerprint, 'hellochrome_auto');
+  assert.equal(wsOut.streamSettings.finalmask.tcp[0].type, 'fragment');
+
+  const hyOut = cfg.outbounds[3] as any;
+  assert.equal(hyOut.protocol, 'hysteria');
+  assert.equal(hyOut.settings.version, 2);
+  assert.equal(hyOut.settings.address, 'hy2.example.org');
+  assert.equal(hyOut.settings.port, 1443);
+  assert.equal(hyOut.streamSettings.network, 'hysteria');
+  assert.equal(hyOut.streamSettings.hysteriaSettings.version, 2);
+  assert.equal(hyOut.streamSettings.hysteriaSettings.auth, 'synth-auth-token');
+  assert.equal(hyOut.streamSettings.tlsSettings.verifyPeerCertByName, 'cert.example.org');
+  assert.equal(hyOut.streamSettings.finalmask.quicParams.congestion, 'bbr');
+});
+
 test('score ranks faster and lower-latency servers higher', () => {
   assert.equal(score(null, 50, 1), 0);
   const fast = score(120, 45, 1);
@@ -209,6 +248,54 @@ test('Android background-crash audit guards remain in place', () => {
   assert.ok(ktSrc.includes('procLock'), 'proc lifecycle must be synchronized');
 });
 
+test('VPN bypass relay and v2RayTun switch guards are in place', () => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const modDir = path.join(root, 'modules', 'vless-tester', 'android', 'src', 'main');
+  const ktDir = path.join(modDir, 'java', 'expo', 'modules', 'vlesstester');
+  const testerKt = fs.readFileSync(path.join(ktDir, 'VlessTesterModule.kt'), 'utf8');
+  const relayKt = fs.readFileSync(path.join(ktDir, 'LocalBypassRelay.kt'), 'utf8');
+  const switchKt = fs.readFileSync(path.join(ktDir, 'V2RayTunSwitchService.kt'), 'utf8');
+  const manifest = fs.readFileSync(path.join(modDir, 'AndroidManifest.xml'), 'utf8');
+
+  assert.ok(testerKt.includes('TRANSPORT_VPN'), 'must detect active VPN transport');
+  assert.ok(testerKt.includes('LocalBypassRelay'), 'must start local bypass relay when allowBypass works');
+  assert.ok(testerKt.includes('dialerProxy'), 'must route Xray outbounds via bypass relay');
+  assert.ok(testerKt.includes('unresolved'), 'must preserve FakeIP/unresolved domains under VPN');
+  assert.ok(testerKt.includes('switchInV2RayTun'), 'must expose switchInV2RayTun');
+  assert.ok(testerKt.includes('openV2RayTunBypass'), 'must expose openV2RayTunBypass');
+  assert.ok(testerKt.includes('runOnQueue(Queues.MAIN)'), 'UI actions must run on MAIN queue without waiting for scans');
+  assert.ok(testerKt.includes('runOnQueue(ioScope)'), 'blocking scan functions must run on IO pool');
+  assert.ok(testerKt.includes('getSystemInsets'), 'must provide native WindowInsets for edge-to-edge Android');
+  assert.ok(testerKt.includes('getSwitchHelperState'), 'must distinguish killed AccessibilityService from disabled');
+  assert.ok(testerKt.includes('inForeground.get()'), 'events must stay gated on foreground');
+
+  assert.ok(relayKt.includes('bindSocket'), 'LocalBypassRelay must bind sockets to physical Network');
+  assert.ok(switchKt.includes('com.v2raytun.android'), 'Switch service must target com.v2raytun.android');
+  assert.ok(switchKt.includes('activeInstance'), 'Switch service must track live instance');
+  assert.ok(switchKt.includes('fun kick()'), 'Switch service must actively kick pending task');
+  assert.ok(switchKt.includes('OPEN_BYPASS'), 'Switch service must support direct jump to Bypass Mode');
+  assert.equal(switchKt.includes('GLOBAL_ACTION_BACK'), false, 'must never call GLOBAL_ACTION_BACK (can close v2RayTun or app on cold start)');
+  assert.ok(switchKt.includes('BYPASS_TIMEOUT_MS'), 'bypass navigation must wait patiently for large app lists');
+  assert.ok(switchKt.includes('findToolbarUpButton'), 'in-app navigation must only use toolbar up button');
+  assert.ok(switchKt.includes('findAccessibilityNodeInfosByViewId'), 'must query full tv_name list without 600-node truncation');
+  assert.ok(switchKt.includes('ID_INFO_CONTAINER'), 'must match server rows via info_container to avoid subscription header false positives');
+  const stepSearchBody = switchKt.slice(switchKt.indexOf('private fun stepSearch'), switchKt.indexOf('private fun stepEnsureConnected'));
+  assert.equal(stepSearchBody.includes('openImportFallback'), false, 'stepSearch must not auto-import duplicates when a node is not found');
+  assert.ok(switchKt.includes('ACTION_SCROLL_BACKWARD'), 'must scroll both directions when searching server list');
+  const signingPlugin = fs.readFileSync(path.join(root, 'plugins', 'withReleaseSigning.js'), 'utf8');
+  assert.ok(signingPlugin.includes('enableV3Signing true'), 'release APK must enable v3 signing');
+  assert.ok(signingPlugin.includes('SYSTEM_ALERT_WINDOW'), 'release manifest plugin must remove SYSTEM_ALERT_WINDOW');
+  assert.ok(manifest.includes('<queries>'), 'AndroidManifest must declare package queries');
+  assert.ok(manifest.includes('com.v2raytun.android'), 'AndroidManifest must query com.v2raytun.android');
+  assert.ok(manifest.includes('V2RayTunSwitchService'), 'AndroidManifest must register switch service');
+
+  const appSrc = fs.readFileSync(path.join(root, 'App.tsx'), 'utf8');
+  assert.ok(appSrc.includes('selectAndTest'), 'App.tsx must support in-place selectAndTest flow');
+  assert.ok(appSrc.includes('fixedSelectedWrap'), 'App.tsx must pin SelectedCard above FlatList');
+  assert.ok(appSrc.includes('getSystemInsets'), 'App.tsx must apply native system insets');
+  assert.ok(appSrc.includes('switchHelperKilled'), 'App.tsx must surface stopped AccessibilityService warning');
+});
+
 test('theme audit: all 3 themes complete and zero hardcoded theme hexes in UI files', () => {
   assert.equal(DEFAULT_THEME, 'journey');
   assert.deepEqual(
@@ -231,6 +318,7 @@ test('theme audit: all 3 themes complete and zero hardcoded theme hexes in UI fi
     path.join(root, 'src', 'components', 'JourneyBackdrop.tsx'),
     path.join(root, 'src', 'components', 'UiControls.tsx'),
     path.join(root, 'src', 'components', 'ResultItem.tsx'),
+    path.join(root, 'src', 'components', 'SelectedCard.tsx'),
   ];
   const hexLiteral = /['"`]#[0-9a-fA-F]{3,8}['"`]/g;
   for (const file of uiFiles) {

@@ -1,4 +1,4 @@
-export type ProxyProto = 'vless' | 'trojan' | 'vmess' | 'ss';
+export type ProxyProto = 'vless' | 'trojan' | 'vmess' | 'ss' | 'hy2';
 
 export type Vless = {
   proto: ProxyProto;
@@ -351,7 +351,44 @@ function parseShadowsocks(s: string): Vless | null {
   };
 }
 
-/** Универсальный разбор прокси-ссылки: vless://, trojan://, vmess://, ss://. */
+function parseHysteria2(s: string): Vless | null {
+  const h = s.indexOf('#');
+  const rawName = h >= 0 ? dec(s.slice(h + 1).replace(/\+/g, ' ')) : '';
+  const body = s.replace(/^(?:hysteria2|hy2):\/\//i, '').slice(0, h >= 0 ? h - s.indexOf('://') - 3 : undefined);
+  const q = body.indexOf('?');
+  const main = q >= 0 ? body.slice(0, q) : body;
+  const query = q >= 0 ? body.slice(q + 1) : '';
+  const at = main.lastIndexOf('@');
+  if (at < 0) return null;
+
+  const auth = dec(main.slice(0, at)).trim();
+  const hostPortRaw = main.slice(at + 1).replace(/\/+$/, '');
+  const m = hostPortRaw.match(/^(\[[^\]]+\]|[^:/?#\[\]@]+)(?::(\d{1,5}))?$/);
+  if (!m) return null;
+
+  const hostRaw = m[1];
+  const host = hostRaw.replace(/^\[|\]$/g, '');
+  const port = m[2] ? parseInt(m[2], 10) : 443;
+  if (!auth || auth.length > 256 || /[\r\n"\\]/.test(auth) || !port || port > 65535) return null;
+  if (isForbiddenHost(host)) return null;
+
+  const params = parseQueryParams(query);
+  params.type = 'hysteria';
+  params.security = 'tls';
+  params.alpn = (params.alpn || 'h3').trim() || 'h3';
+
+  return {
+    proto: 'hy2',
+    raw: s,
+    name: cleanName(rawName, hostRaw, port),
+    id: auth,
+    host,
+    port,
+    params,
+  };
+}
+
+/** Универсальный разбор прокси-ссылки: vless://, trojan://, vmess://, ss://, hysteria2://, hy2://. */
 export function parseVless(raw: string): Vless | null {
   if (typeof raw !== 'string') return null;
   const s = raw
@@ -364,6 +401,7 @@ export function parseVless(raw: string): Vless | null {
   if (/^trojan:\/\//i.test(s)) return parseVlessOrTrojan(s, 'trojan');
   if (/^vmess:\/\//i.test(s)) return parseVmess(s);
   if (/^ss:\/\//i.test(s)) return parseShadowsocks(s);
+  if (/^(?:hysteria2|hy2):\/\//i.test(s)) return parseHysteria2(s);
   return null;
 }
 
@@ -405,11 +443,15 @@ function stream(p: Record<string, string>, host: string) {
           .map(x => x.trim())
           .filter(Boolean)
       : undefined;
+    const vcn = (p.vcn || p.verifyPeerCertByName || '').trim();
+    const pcs = (p.pcs || p.pinnedPeerCertSha256 || '').trim();
     s.tlsSettings = {
       serverName: (p.sni || '').trim() || firstHost(p.host),
       fingerprint: (p.fp || '').trim() || undefined,
       alpn: alpn && alpn.length ? alpn : undefined,
       allowInsecure: isTruthy(p.allowInsecure) || isTruthy(p.insecure) ? true : undefined,
+      verifyPeerCertByName: vcn || undefined,
+      pinnedPeerCertSha256: pcs || undefined,
     };
   }
 
@@ -496,10 +538,49 @@ function stream(p: Record<string, string>, host: string) {
     };
   }
 
+  const fm = parseExtraJson(p.fm || p.finalmask);
+  if (fm) {
+    s.finalmask = fm;
+  }
+
   return s;
 }
 
 function buildOutbound(l: Vless, tag: string) {
+  if (l.proto === 'hy2') {
+    const p = l.params;
+    const alpn = p.alpn
+      ? p.alpn
+          .split(',')
+          .map(x => x.trim())
+          .filter(Boolean)
+      : ['h3'];
+    const vcn = (p.vcn || p.verifyPeerCertByName || '').trim();
+    const pcs = (p.pcs || p.pinnedPeerCertSha256 || '').trim();
+    const fm = parseExtraJson(p.fm || p.finalmask);
+    const ss: Record<string, any> = {
+      network: 'hysteria',
+      security: 'tls',
+      hysteriaSettings: { version: 2, auth: l.id },
+      tlsSettings: {
+        serverName: (p.sni || '').trim() || l.host,
+        alpn: alpn.length ? alpn : ['h3'],
+        allowInsecure: isTruthy(p.allowInsecure) || isTruthy(p.insecure) ? true : undefined,
+        verifyPeerCertByName: vcn || undefined,
+        pinnedPeerCertSha256: pcs || undefined,
+      },
+      sockopt: {
+        domainStrategy: l.host.includes(':') ? 'AsIs' : 'UseIPv4',
+      },
+    };
+    if (fm) ss.finalmask = fm;
+    return {
+      tag,
+      protocol: 'hysteria',
+      settings: { version: 2, address: l.host, port: l.port },
+      streamSettings: ss,
+    };
+  }
   if (l.proto === 'trojan') {
     return {
       tag,

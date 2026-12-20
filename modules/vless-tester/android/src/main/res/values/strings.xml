@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+  <string name="v2raytun_switch_desc">Ищет выбранный узел по имени внутри v2RayTun и переключает его по нажатию из VLESS Checker. Работает только в окне v2RayTun в течение нескольких секунд после нажатия.</string>
+</resources>

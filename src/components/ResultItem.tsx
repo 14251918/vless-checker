@@ -48,6 +48,7 @@ type Props = {
   item: Row;
   index: number;
   fav: boolean;
+  selected?: boolean;
   dots: string;
   doms: string;
   fmtWhen: (ts: number) => string;
@@ -58,7 +59,7 @@ type Props = {
 };
 
 export const ResultItem = memo(
-  ({ item, index, fav, dots, doms, fmtWhen, theme, onCopy, onFav, onMenu }: Props) => {
+  ({ item, index, fav, selected, dots, doms, fmtWhen, theme, onCopy, onFav, onMenu }: Props) => {
     const sc = statusColors(item, theme);
     const hasSpeed = item.ok && item.tested && item.mbps != null;
     const speedRatio = item.mbps == null ? 0 : Math.min(item.mbps / SPEED_BAR_MAX, 1);
@@ -75,12 +76,15 @@ export const ResultItem = memo(
         android_ripple={{ color: theme.raised }}
         style={({ pressed }) => [
           styles.card,
-          { backgroundColor: theme.surface, borderColor: theme.border },
+          {
+            backgroundColor: theme.surface,
+            borderColor: selected ? theme.accentBorder : theme.border,
+          },
           !item.ok && !item.unchecked && styles.dead,
           pressed && { backgroundColor: theme.raised },
         ]}
       >
-        <View style={[styles.stripe, { backgroundColor: sc.fg }]} />
+        <View style={[styles.stripe, { backgroundColor: selected && item.ok ? theme.accent : sc.fg }]} />
         <View style={[styles.badge, { borderColor: sc.border, backgroundColor: sc.bg }]}>
           <Text style={[styles.badgeText, { color: sc.fg }]}>
             {item.unchecked ? '-' : item.ok ? item.score : '✕'}
@@ -92,6 +96,16 @@ export const ResultItem = memo(
             <Text style={[styles.name, { color: theme.textStrong }]} numberOfLines={1}>
               {index + 1}. {item.link.name}
             </Text>
+            {selected && (
+              <View
+                style={[
+                  styles.selBadge,
+                  { backgroundColor: theme.accentFill, borderColor: theme.accentBorder },
+                ]}
+              >
+                <Text style={[styles.selBadgeText, { color: theme.accentSoft }]}>Выбран</Text>
+              </View>
+            )}
             {dots !== '' &&
               dots
                 .split(',')
@@ -279,6 +293,16 @@ const styles = StyleSheet.create({
     width: 7,
     height: 7,
     borderRadius: 3.5,
+  },
+  selBadge: {
+    borderWidth: 1,
+    borderRadius: 5,
+    paddingHorizontal: 5,
+    paddingVertical: 0.5,
+  },
+  selBadgeText: {
+    fontSize: 10,
+    fontWeight: '700',
   },
   metaRow: {
     flexDirection: 'row',

@@ -1,6 +1,12 @@
 const fs = require('fs');
 const path = require('path');
-const { withAppBuildGradle } = require('expo/config-plugins');
+const { withAndroidManifest, withAppBuildGradle } = require('expo/config-plugins');
+
+const REMOVED_PERMISSIONS = [
+  'android.permission.SYSTEM_ALERT_WINDOW',
+  'android.permission.READ_EXTERNAL_STORAGE',
+  'android.permission.WRITE_EXTERNAL_STORAGE',
+];
 
 function escapeGradle(str) {
   return String(str).replace(/\\/g, '\\\\').replace(/'/g, "\\'");
@@ -30,6 +36,30 @@ function loadSigningConfig(projectRoot) {
  * or a gitignored signing.local.json file, falling back cleanly to debug signing.
  */
 module.exports = function withReleaseSigning(config) {
+  config = withAndroidManifest(config, mod => {
+    const manifest = mod.modResults.manifest;
+    manifest.$ = manifest.$ || {};
+    if (!manifest.$['xmlns:tools']) {
+      manifest.$['xmlns:tools'] = 'http://schemas.android.com/tools';
+    }
+    const existing = Array.isArray(manifest['uses-permission'])
+      ? manifest['uses-permission']
+      : [];
+    const filtered = existing.filter(
+      item => !REMOVED_PERMISSIONS.includes(item?.$?.['android:name']),
+    );
+    for (const perm of REMOVED_PERMISSIONS) {
+      filtered.push({
+        $: {
+          'android:name': perm,
+          'tools:node': 'remove',
+        },
+      });
+    }
+    manifest['uses-permission'] = filtered;
+    return mod;
+  });
+
   return withAppBuildGradle(config, mod => {
     const raw = loadSigningConfig(mod.modRequest.projectRoot);
     if (!raw) return mod;
@@ -46,6 +76,9 @@ module.exports = function withReleaseSigning(config) {
             storePassword '${storePassword}'
             keyAlias '${keyAlias}'
             keyPassword '${keyPassword}'
+            enableV1Signing false
+            enableV2Signing true
+            enableV3Signing true
         }`;
       contents = contents.replace(
         /(signingConfigs\s*\{\s*debug\s*\{[\s\S]*?\}\s*)(\})/,
